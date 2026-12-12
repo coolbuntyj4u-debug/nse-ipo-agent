@@ -186,7 +186,10 @@ def fetch_recent_mainboard_ipos(session):
                     item.get("symbol") or item.get("securitySymbol") or ""
                 ).strip().upper()
                 company = str(
-                    item.get("company") or item.get("companyName") or item.get("securityName") or symbol
+                    item.get("company")
+                    or item.get("companyName")
+                    or item.get("securityName")
+                    or symbol
                 ).strip()
 
                 listing_date = parse_nse_date(item.get("listingDate"))
@@ -219,8 +222,16 @@ def fetch_yfinance_fallback(symbol):
             ltp = float(hist["Close"].iloc[-1])
         else:
             print(f"yfinance returned empty history for {symbol}.NS")
+
+        if ltp is None:
+            fast = getattr(ticker, "fast_info", None) or {}
+            last_px = fast.get("lastPrice") or fast.get("previousClose")
+            if last_px is not None:
+                ltp = float(last_px)
     except Exception as exc:
         print(f"yfinance fallback error for {symbol}.NS: {exc}")
+    finally:
+        time.sleep(0.8)
     return ltp, first_day_high, support
 
 
@@ -263,7 +274,8 @@ def fetch_symbol_metrics(session, symbol, existing_first_day_high=None, existing
         if h_resp.status_code == 200:
             hist_rows = (h_resp.json() or {}).get("data") or []
             valid_rows = [
-                r for r in hist_rows
+                r
+                for r in hist_rows
                 if str(r.get("CH_SERIES") or series_found).strip().upper() in VALID_SERIES
             ]
             if valid_rows:
