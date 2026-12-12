@@ -21,6 +21,10 @@ SHEET_NAME = "IPO_Tracker"
 ROLLING_DAYS = 90
 VALID_SERIES = {"EQ", "BE"}
 
+SYMBOL_ALIASES = {
+    "OLAPP": "OLAELEC",
+}
+
 GREEN_FILL = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
 AMBER_FILL = PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid")
 HEADER_FILL = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
@@ -210,26 +214,35 @@ def fetch_recent_mainboard_ipos(session):
 
 
 def fetch_yfinance_fallback(symbol):
+    yf_sym = SYMBOL_ALIASES.get(symbol, symbol)
     ltp = None
     first_day_high = None
     support = None
     try:
-        ticker = yf.Ticker(f"{symbol}.NS")
+        ticker = yf.Ticker(f"{yf_sym}.NS")
         hist = ticker.history(period="3mo", interval="1d", timeout=10)
         if hist is not None and not hist.empty:
             first_day_high = float(hist["High"].iloc[0])
             support = float(hist["Low"].min())
             ltp = float(hist["Close"].iloc[-1])
-        else:
-            print(f"yfinance returned empty history for {symbol}.NS")
 
         if ltp is None:
             fast = getattr(ticker, "fast_info", None) or {}
             last_px = fast.get("lastPrice") or fast.get("previousClose")
             if last_px is not None:
                 ltp = float(last_px)
+
+        if ltp is None:
+            info = getattr(ticker, "info", None) or {}
+            px = (
+                info.get("currentPrice")
+                or info.get("regularMarketPrice")
+                or info.get("previousClose")
+            )
+            if px is not None:
+                ltp = float(px)
     except Exception as exc:
-        print(f"yfinance fallback error for {symbol}.NS: {exc}")
+        print(f"yfinance fallback error for {yf_sym}.NS: {exc}")
     finally:
         time.sleep(0.8)
     return ltp, first_day_high, support
@@ -323,122 +336,4 @@ def build_workbook(existing_bytes, ipo_rows, session):
     existing_map = {}
     if existing_bytes:
         try:
-            prev_df = pd.read_excel(io.BytesIO(existing_bytes), sheet_name=SHEET_NAME)
-            for _, r in prev_df.iterrows():
-                sym = str(r.get("Symbol") or "").strip().upper()
-                if sym:
-                    existing_map[sym] = {
-                        "First_Day_High": r.get("First_Day_High"),
-                        "Support": r.get("Support"),
-                        "Breakout_Date": r.get("Breakout_Date"),
-                    }
-        except Exception as exc:
-            print(f"Note reading existing sheet: {exc}")
-
-    now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    output_rows = []
-
-    for item in ipo_rows:
-        sym = item["Symbol"]
-        prev = existing_map.get(sym, {})
-        prev_high = float(prev["First_Day_High"]) if pd.notna(prev.get("First_Day_High")) else None
-        prev_supp = float(prev["Support"]) if pd.notna(prev.get("Support")) else None
-        prev_bdate = prev.get("Breakout_Date") if pd.notna(prev.get("Breakout_Date")) else ""
-
-        ltp, high_1d, support = fetch_symbol_metrics(session, sym, prev_high, prev_supp)
-        time.sleep(0.4)
-
-        pct_vs_high = None
-        signal = "Tracking"
-        breakout_date = prev_bdate
-
-        if ltp is not None and high_1d and high_1d > 0:
-            pct_vs_high = round(((ltp - high_1d) / high_1d) * 100.0, 2)
-            if ltp >= high_1d:
-                signal = "Crossed High"
-                if not breakout_date:
-                    breakout_date = today_str
-            elif ltp >= high_1d * 0.98:
-                signal = "Near Breakout"
-
-        output_rows.append({
-            "Symbol": sym,
-            "Company": item["Company"],
-            "Listing_Date": str(item["Listing_Date"]),
-            "First_Day_High": high_1d,
-            "LTP": ltp,
-            "Diff_Pct_vs_High": pct_vs_high,
-            "Support": support,
-            "Breakout_Date": breakout_date,
-            "Signal": signal,
-            "Last_Updated": now_str,
-        })
-
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = SHEET_NAME
-
-    headers = [
-        "Symbol",
-        "Company",
-        "Listing_Date",
-        "First_Day_High",
-        "LTP",
-        "Diff_Pct_vs_High",
-        "Support",
-        "Breakout_Date",
-        "Signal",
-        "Last_Updated",
-    ]
-    ws.append(headers)
-    for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = HEADER_FILL
-        cell.font = HEADER_FONT
-
-    for r_idx, row_dict in enumerate(output_rows, start=2):
-        row_vals = [row_dict.get(h) for h in headers]
-        ws.append(row_vals)
-
-        sig = row_dict.get("Signal")
-        fill = None
-        if sig == "Crossed High":
-            fill = GREEN_FILL
-        elif sig == "Near Breakout":
-            fill = AMBER_FILL
-
-        if fill:
-            for c_idx in range(1, len(headers) + 1):
-                ws.cell(row=r_idx, column=c_idx).fill = fill
-
-    for col in ws.columns:
-        max_len = max((len(str(cell.value or "")) for cell in col), default=10)
-        ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 42)
-
-    out_buf = io.BytesIO()
-    wb.save(out_buf)
-    return out_buf.getvalue()
-
-
-def main():
-    drive_service = get_drive_service()
-    target_folder_id = get_or_create_folder_path(drive_service, DRIVE_FOLDER_PATH)
-    existing_file_id = find_file_in_folder(drive_service, target_folder_id, EXCEL_FILENAME)
-    existing_bytes = (
-        download_excel_bytes(drive_service, existing_file_id) if existing_file_id else None
-    )
-
-    session = create_nse_session()
-    ipo_rows = fetch_recent_mainboard_ipos(session)
-    print(f"Found {len(ipo_rows)} NSE Mainboard IPOs in rolling {ROLLING_DAYS}-day window.")
-
-    excel_bytes = build_workbook(existing_bytes, ipo_rows, session)
-    file_id = upload_excel_bytes(
-        drive_service, target_folder_id, EXCEL_FILENAME, existing_file_id, excel_bytes
-    )
-    print(f"Updated '{EXCEL_FILENAME}' (ID: {file_id}) in {' > '.join(DRIVE_FOLDER_PATH)}.")
-
-
-if __name__ == "__main__":
-    main()
+            prev_df = pd.read_excel(io.BytesIO(existing_bytes), sheet_name
