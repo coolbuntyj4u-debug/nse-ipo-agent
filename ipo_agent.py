@@ -155,6 +155,10 @@ def fetch_recent_mainboard_ipos(session):
             data = resp.json()
             rows = data if isinstance(data, list) else data.get("data") or data.get("result") or []
             print(f"Raw items from {url}: {len(rows)}")
+            if rows and isinstance(rows[0], dict):
+                print(f"Sample keys from {url}: {list(rows[0].keys())}")
+                print(f"Sample row 0: {rows[0]}")
+
             for item in rows:
                 if not is_strict_mainboard(item):
                     continue
