@@ -1,7 +1,9 @@
 import io
 import json
+import math
 import os
 import time
+import zipfile
 from datetime import datetime, timedelta, timezone
 
 import openpyxl
@@ -29,6 +31,16 @@ GREEN_FILL = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="so
 AMBER_FILL = PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid")
 HEADER_FILL = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
 HEADER_FONT = Font(color="FFFFFF", bold=True)
+
+
+def clean_num(val):
+    if val is None:
+        return None
+    try:
+        num = float(val)
+        return None if math.isnan(num) or math.isinf(num) or num <= 0 else num
+    except (TypeError, ValueError):
+        return None
 
 
 def get_drive_service():
@@ -132,6 +144,49 @@ def create_nse_session():
     return session
 
 
+def fetch_latest_bhavcopy_map(session):
+    """Fetch the most recent available NSE CM UDiFF Bhavcopy for bulk EQ/BE LTP lookup."""
+    bhav_map = {}
+    today = datetime.now(IST).date()
+    for offset in range(0, 7):
+        dt = today - timedelta(days=offset)
+        if dt.weekday() >= 5:
+            continue
+        ymd = dt.strftime("%Y%m%d")
+        url = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip"
+        try:
+            resp = session.get(url, timeout=15)
+            if resp.status_code == 200 and resp.content[:2] == b"PK":
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+                    if csv_names:
+                        df = pd.read_csv(zf.open(csv_names[0]))
+                        sym_col = "TckrSymb" if "TckrSymb" in df.columns else "SYMBOL"
+                        ser_col = "SctySrs" if "SctySrs" in df.columns else "SERIES"
+                        cls_col = "ClsPric" if "ClsPric" in df.columns else "CLOSE"
+                        last_col = "LastPric" if "LastPric" in df.columns else cls_col
+                        high_col = "HghPric" if "HghPric" in df.columns else "HIGH"
+                        low_col = "LwPric" if "LwPric" in df.columns else "LOW"
+
+                        for _, r in df.iterrows():
+                            srs = str(r.get(ser_col) or "").strip().upper()
+                            if srs not in VALID_SERIES:
+                                continue
+                            sym = str(r.get(sym_col) or "").strip().upper()
+                            px = clean_num(r.get(last_col)) or clean_num(r.get(cls_col))
+                            if sym and px:
+                                bhav_map[sym] = {
+                                    "ltp": px,
+                                    "high": clean_num(r.get(high_col)),
+                                    "low": clean_num(r.get(low_col)),
+                                }
+                print(f"Loaded {len(bhav_map)} EQ/BE prices from Bhavcopy ({ymd}).")
+                break
+        except Exception as exc:
+            print(f"Bhavcopy check {ymd} skipped: {exc}")
+    return bhav_map
+
+
 def is_strict_mainboard(item):
     sec_type = str(item.get("securityType") or "").strip().upper()
     series = str(item.get("series") or "").strip().upper()
@@ -222,95 +277,111 @@ def fetch_yfinance_fallback(symbol):
         ticker = yf.Ticker(f"{yf_sym}.NS")
         hist = ticker.history(period="3mo", interval="1d", timeout=10)
         if hist is not None and not hist.empty:
-            first_day_high = float(hist["High"].iloc[0])
-            support = float(hist["Low"].min())
-            ltp = float(hist["Close"].iloc[-1])
+            valid_highs = hist["High"].dropna()
+            valid_lows = hist["Low"].dropna()
+            valid_closes = hist["Close"].dropna()
+
+            if not valid_highs.empty:
+                first_day_high = clean_num(valid_highs.iloc[0])
+            if not valid_lows.empty:
+                support = clean_num(valid_lows.min())
+            if not valid_closes.empty:
+                ltp = clean_num(valid_closes.iloc[-1])
 
         if ltp is None:
             fast = getattr(ticker, "fast_info", None) or {}
-            last_px = fast.get("lastPrice") or fast.get("previousClose")
-            if last_px is not None:
-                ltp = float(last_px)
+            ltp = clean_num(fast.get("lastPrice")) or clean_num(fast.get("previousClose"))
 
         if ltp is None:
             info = getattr(ticker, "info", None) or {}
-            px = (
-                info.get("currentPrice")
-                or info.get("regularMarketPrice")
-                or info.get("previousClose")
+            ltp = (
+                clean_num(info.get("currentPrice"))
+                or clean_num(info.get("regularMarketPrice"))
+                or clean_num(info.get("previousClose"))
             )
-            if px is not None:
-                ltp = float(px)
     except Exception as exc:
         print(f"yfinance fallback error for {yf_sym}.NS: {exc}")
     finally:
-        time.sleep(0.8)
+        time.sleep(0.5)
     return ltp, first_day_high, support
 
 
-def fetch_symbol_metrics(session, symbol, existing_first_day_high=None, existing_support=None):
+def fetch_symbol_metrics(
+    session, symbol, bhav_map, existing_first_day_high=None, existing_support=None
+):
     ltp = None
-    first_day_high = existing_first_day_high
-    support = existing_support
+    first_day_high = clean_num(existing_first_day_high)
+    support = clean_num(existing_support)
     series_found = "EQ"
 
+    # 1. Check NSE Bhavcopy bulk cache first
+    aliased = SYMBOL_ALIASES.get(symbol, symbol)
+    bhav_entry = bhav_map.get(symbol) or bhav_map.get(aliased)
+    if bhav_entry:
+        ltp = clean_num(bhav_entry.get("ltp"))
+        b_low = clean_num(bhav_entry.get("low"))
+        if b_low is not None:
+            support = min(support, b_low) if support is not None else b_low
+
+    # 2. Try NSE live quote endpoint
     try:
         q_resp = session.get(
-            f"https://www.nseindia.com/api/quote-equity?symbol={symbol}", timeout=12
+            f"https://www.nseindia.com/api/quote-equity?symbol={aliased}", timeout=12
         )
         if q_resp.status_code == 200:
             q_data = q_resp.json()
             price_info = q_data.get("priceInfo") or {}
             metadata = q_data.get("metadata") or {}
             series_found = str(metadata.get("series") or "EQ").strip().upper()
-            raw_ltp = price_info.get("lastPrice") or price_info.get("close")
+            raw_ltp = clean_num(price_info.get("lastPrice")) or clean_num(price_info.get("close"))
             if raw_ltp is not None:
-                ltp = float(raw_ltp)
-            intra_high = (price_info.get("intraDayHighLow") or {}).get("max")
-            intra_low = (price_info.get("intraDayHighLow") or {}).get("min")
+                ltp = raw_ltp
+            intra_high = clean_num((price_info.get("intraDayHighLow") or {}).get("max"))
+            intra_low = clean_num((price_info.get("intraDayHighLow") or {}).get("min"))
             if first_day_high is None and intra_high is not None:
-                first_day_high = float(intra_high)
+                first_day_high = intra_high
             if support is None and intra_low is not None:
-                support = float(intra_low)
-        else:
-            print(f"NSE quote status {q_resp.status_code} for {symbol}")
+                support = intra_low
     except Exception as exc:
         print(f"Quote error for {symbol}: {exc}")
 
-    try:
-        to_dt = datetime.now(IST).strftime("%d-%m-%Y")
-        from_dt = (datetime.now(IST) - timedelta(days=ROLLING_DAYS)).strftime("%d-%m-%Y")
-        h_resp = session.get(
-            f"https://www.nseindia.com/api/historical/cm/equity?symbol={symbol}&from={from_dt}&to={to_dt}",
-            timeout=12,
-        )
-        if h_resp.status_code == 200:
-            hist_rows = (h_resp.json() or {}).get("data") or []
-            valid_rows = [
-                r
-                for r in hist_rows
-                if str(r.get("CH_SERIES") or series_found).strip().upper() in VALID_SERIES
-            ]
-            if valid_rows:
-                chrono = list(reversed(valid_rows))
-                first_row = chrono[0]
-                day1_high = first_row.get("CH_TRADE_HIGH_PRICE") or first_row.get("CH_HIGH_PRICE")
-                if day1_high is not None and first_day_high is None:
-                    first_day_high = float(day1_high)
-
-                lows = [
-                    float(r.get("CH_TRADE_LOW_PRICE") or r.get("CH_LOW_PRICE"))
-                    for r in chrono
-                    if (r.get("CH_TRADE_LOW_PRICE") or r.get("CH_LOW_PRICE")) is not None
+    # 3. Try NSE historical endpoint if Day-1 High or Support is missing
+    if first_day_high is None or support is None:
+        try:
+            to_dt = datetime.now(IST).strftime("%d-%m-%Y")
+            from_dt = (datetime.now(IST) - timedelta(days=ROLLING_DAYS)).strftime("%d-%m-%Y")
+            h_resp = session.get(
+                f"https://www.nseindia.com/api/historical/cm/equity?symbol={aliased}&from={from_dt}&to={to_dt}",
+                timeout=12,
+            )
+            if h_resp.status_code == 200:
+                hist_rows = (h_resp.json() or {}).get("data") or []
+                valid_rows = [
+                    r
+                    for r in hist_rows
+                    if str(r.get("CH_SERIES") or series_found).strip().upper() in VALID_SERIES
                 ]
-                if lows:
-                    period_low = min(lows)
-                    support = min(support, period_low) if support is not None else period_low
-        else:
-            print(f"NSE historical status {h_resp.status_code} for {symbol}")
-    except Exception as exc:
-        print(f"Historical error for {symbol}: {exc}")
+                if valid_rows:
+                    chrono = list(reversed(valid_rows))
+                    first_row = chrono[0]
+                    day1_high = clean_num(
+                        first_row.get("CH_TRADE_HIGH_PRICE") or first_row.get("CH_HIGH_PRICE")
+                    )
+                    if day1_high is not None and first_day_high is None:
+                        first_day_high = day1_high
 
+                    lows = [
+                        clean_num(r.get("CH_TRADE_LOW_PRICE") or r.get("CH_LOW_PRICE"))
+                        for r in chrono
+                    ]
+                    lows = [x for x in lows if x is not None]
+                    if lows:
+                        period_low = min(lows)
+                        support = min(support, period_low) if support is not None else period_low
+        except Exception as exc:
+            print(f"Historical error for {symbol}: {exc}")
+
+    # 4. Fallback to yfinance (NaN-safe)
     if ltp is None or first_day_high is None or support is None:
         yf_ltp, yf_high, yf_supp = fetch_yfinance_fallback(symbol)
         if ltp is None and yf_ltp is not None:
@@ -320,19 +391,19 @@ def fetch_symbol_metrics(session, symbol, existing_first_day_high=None, existing
         if support is None and yf_supp is not None:
             support = yf_supp
 
-    print(f"[DEBUG] {symbol}: nse_ltp={ltp}, nse_high={first_day_high}, nse_supp={support}")
+    print(f"[DEBUG] {symbol}: ltp={ltp}, high={first_day_high}, supp={support}")
 
     if first_day_high is not None:
-        first_day_high = round(float(first_day_high), 2)
+        first_day_high = round(first_day_high, 2)
     if ltp is not None:
-        ltp = round(float(ltp), 2)
+        ltp = round(ltp, 2)
     if support is not None:
-        support = round(float(support), 2)
+        support = round(support, 2)
 
     return ltp, first_day_high, support
 
 
-def build_workbook(existing_bytes, ipo_rows, session):
+def build_workbook(existing_bytes, ipo_rows, session, bhav_map):
     existing_map = {}
     if existing_bytes:
         try:
@@ -341,8 +412,8 @@ def build_workbook(existing_bytes, ipo_rows, session):
                 sym = str(r.get("Symbol") or "").strip().upper()
                 if sym:
                     existing_map[sym] = {
-                        "First_Day_High": r.get("First_Day_High"),
-                        "Support": r.get("Support"),
+                        "First_Day_High": clean_num(r.get("First_Day_High")),
+                        "Support": clean_num(r.get("Support")),
                         "Breakout_Date": r.get("Breakout_Date"),
                     }
         except Exception as exc:
@@ -355,12 +426,14 @@ def build_workbook(existing_bytes, ipo_rows, session):
     for item in ipo_rows:
         sym = item["Symbol"]
         prev = existing_map.get(sym, {})
-        prev_high = float(prev["First_Day_High"]) if pd.notna(prev.get("First_Day_High")) else None
-        prev_supp = float(prev["Support"]) if pd.notna(prev.get("Support")) else None
+        prev_high = prev.get("First_Day_High")
+        prev_supp = prev.get("Support")
         prev_bdate = prev.get("Breakout_Date") if pd.notna(prev.get("Breakout_Date")) else ""
 
-        ltp, high_1d, support = fetch_symbol_metrics(session, sym, prev_high, prev_supp)
-        time.sleep(0.4)
+        ltp, high_1d, support = fetch_symbol_metrics(
+            session, sym, bhav_map, prev_high, prev_supp
+        )
+        time.sleep(0.3)
 
         pct_vs_high = None
         signal = "Tracking"
@@ -443,10 +516,11 @@ def main():
     )
 
     session = create_nse_session()
+    bhav_map = fetch_latest_bhavcopy_map(session)
     ipo_rows = fetch_recent_mainboard_ipos(session)
     print(f"Found {len(ipo_rows)} NSE Mainboard IPOs in rolling {ROLLING_DAYS}-day window.")
 
-    excel_bytes = build_workbook(existing_bytes, ipo_rows, session)
+    excel_bytes = build_workbook(existing_bytes, ipo_rows, session, bhav_map)
     file_id = upload_excel_bytes(
         drive_service, target_folder_id, EXCEL_FILENAME, existing_file_id, excel_bytes
     )
