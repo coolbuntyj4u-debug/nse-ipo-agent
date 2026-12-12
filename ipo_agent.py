@@ -8,6 +8,7 @@ import openpyxl
 from openpyxl.styles import Font, PatternFill
 import pandas as pd
 import requests
+import yfinance as yf
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -119,11 +120,22 @@ def create_nse_session():
         "Connection": "keep-alive",
     })
     try:
-        session.get("https://www.nseindia.com/", timeout=15)
-        time.sleep(1)
+        r = session.get("https://www.nseindia.com/", timeout=15)
+        print(f"NSE homepage warmup status: {r.status_code}")
+        time.sleep(1.5)
     except Exception as exc:
         print(f"Warning during NSE session warmup: {exc}")
     return session
+
+
+def is_strict_mainboard(item):
+    series = str(item.get("series") or "").strip().upper()
+    category = str(
+        item.get("issueCategory") or item.get("category") or item.get("marketType") or ""
+    ).strip().upper()
+    if "SME" in category or "EMERGE" in category or series == "SM" or series == "ST":
+        return False
+    return series in VALID_SERIES or "MAINBOARD" in category or "MAIN BOARD" in category
 
 
 def fetch_recent_mainboard_ipos(session):
@@ -136,17 +148,13 @@ def fetch_recent_mainboard_ipos(session):
     for url in endpoints:
         try:
             resp = session.get(url, timeout=20)
+            print(f"Fetched {url} -> status {resp.status_code}")
             if resp.status_code != 200:
-                print(f"NSE endpoint {url} returned status {resp.status_code}")
                 continue
             data = resp.json()
             rows = data if isinstance(data, list) else data.get("data") or data.get("result") or []
             for item in rows:
-                series = str(item.get("series") or "").strip().upper()
-                category = str(item.get("issueCategory") or item.get("category") or "").upper()
-                if series and series not in VALID_SERIES:
-                    continue
-                if "SME" in category:
+                if not is_strict_mainboard(item):
                     continue
 
                 symbol = str(
@@ -186,6 +194,22 @@ def fetch_recent_mainboard_ipos(session):
     return list(deduped.values())
 
 
+def fetch_yfinance_fallback(symbol):
+    ltp = None
+    first_day_high = None
+    support = None
+    try:
+        ticker = yf.Ticker(f"{symbol}.NS")
+        hist = ticker.history(period="3mo", interval="1d")
+        if hist is not None and not hist.empty:
+            first_day_high = float(hist["High"].iloc[0])
+            support = float(hist["Low"].min())
+            ltp = float(hist["Close"].iloc[-1])
+    except Exception as exc:
+        print(f"yfinance fallback error for {symbol}: {exc}")
+    return ltp, first_day_high, support
+
+
 def fetch_symbol_metrics(session, symbol, existing_first_day_high=None, existing_support=None):
     ltp = None
     first_day_high = existing_first_day_high
@@ -201,9 +225,11 @@ def fetch_symbol_metrics(session, symbol, existing_first_day_high=None, existing
             price_info = q_data.get("priceInfo") or {}
             metadata = q_data.get("metadata") or {}
             series_found = str(metadata.get("series") or "EQ").strip().upper()
-            ltp = price_info.get("lastPrice") or price_info.get("close")
-            if ltp is not None:
-                ltp = float(ltp)
+            raw_ltp = price_info.get("lastPrice") or price_info.get("close")
+            if raw_ltp is not None:
+                ltp = float(raw_ltp)
+        else:
+            print(f"NSE quote status {q_resp.status_code} for {symbol}")
     except Exception as exc:
         print(f"Quote error for {symbol}: {exc}")
 
@@ -221,7 +247,6 @@ def fetch_symbol_metrics(session, symbol, existing_first_day_high=None, existing
                 if str(r.get("CH_SERIES") or series_found).strip().upper() in VALID_SERIES
             ]
             if valid_rows:
-                # NSE historical data typically returns newest first; reverse for chronological order
                 chrono = list(reversed(valid_rows))
                 first_row = chrono[0]
                 day1_high = first_row.get("CH_TRADE_HIGH_PRICE") or first_row.get("CH_HIGH_PRICE")
@@ -235,9 +260,20 @@ def fetch_symbol_metrics(session, symbol, existing_first_day_high=None, existing
                 ]
                 if lows:
                     period_low = min(lows)
-                    support = round(min(support, period_low), 2) if support is not None else round(period_low, 2)
+                    support = min(support, period_low) if support is not None else period_low
+        else:
+            print(f"NSE historical status {h_resp.status_code} for {symbol}")
     except Exception as exc:
         print(f"Historical error for {symbol}: {exc}")
+
+    if ltp is None or first_day_high is None or support is None:
+        yf_ltp, yf_high, yf_supp = fetch_yfinance_fallback(symbol)
+        if ltp is None and yf_ltp is not None:
+            ltp = yf_ltp
+        if first_day_high is None and yf_high is not None:
+            first_day_high = yf_high
+        if support is None and yf_supp is not None:
+            support = yf_supp
 
     if first_day_high is not None:
         first_day_high = round(float(first_day_high), 2)
