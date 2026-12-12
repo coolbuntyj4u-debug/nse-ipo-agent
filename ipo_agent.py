@@ -129,36 +129,55 @@ def create_nse_session():
 
 
 def is_strict_mainboard(item):
+    sec_type = str(item.get("securityType") or "").strip().upper()
     series = str(item.get("series") or "").strip().upper()
+    company = str(item.get("company") or item.get("companyName") or "").strip().upper()
     category = str(
         item.get("issueCategory") or item.get("category") or item.get("marketType") or ""
     ).strip().upper()
-    if "SME" in category or "EMERGE" in category or series in {"SM", "ST"}:
+
+    if (
+        "SME" in category
+        or "EMERGE" in category
+        or "SME" in company
+        or "EMERGE" in company
+        or series in {"SM", "ST"}
+    ):
         return False
-    return series in VALID_SERIES or "MAINBOARD" in category or "MAIN BOARD" in category
+
+    return (
+        sec_type == "EQUITY"
+        or series in VALID_SERIES
+        or "MAINBOARD" in category
+        or "MAIN BOARD" in category
+    )
+
+
+def parse_nse_date(date_val):
+    s = str(date_val or "").strip()
+    if not s or s in {"-", "NA", "N/A", "NONE", "NULL"}:
+        return None
+    for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s.title(), fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def fetch_recent_mainboard_ipos(session):
     today = datetime.now(IST).date()
     cutoff = today - timedelta(days=ROLLING_DAYS)
-    endpoints = [
-        "https://www.nseindia.com/api/public-past-issues",
-        "https://www.nseindia.com/api/ipo-current-issue",
-    ]
+    url = "https://www.nseindia.com/api/public-past-issues"
     records = []
-    for url in endpoints:
-        try:
-            resp = session.get(url, timeout=20)
-            print(f"Fetched {url} -> status {resp.status_code}")
-            if resp.status_code != 200:
-                continue
+
+    try:
+        resp = session.get(url, timeout=20)
+        print(f"Fetched {url} -> status {resp.status_code}")
+        if resp.status_code == 200:
             data = resp.json()
             rows = data if isinstance(data, list) else data.get("data") or data.get("result") or []
             print(f"Raw items from {url}: {len(rows)}")
-            if rows and isinstance(rows[0], dict):
-                print(f"Sample keys from {url}: {list(rows[0].keys())}")
-                print(f"Sample row 0: {rows[0]}")
-
             for item in rows:
                 if not is_strict_mainboard(item):
                     continue
@@ -167,29 +186,18 @@ def fetch_recent_mainboard_ipos(session):
                     item.get("symbol") or item.get("securitySymbol") or ""
                 ).strip().upper()
                 company = str(
-                    item.get("companyName") or item.get("securityName") or symbol
+                    item.get("company") or item.get("companyName") or item.get("securityName") or symbol
                 ).strip()
 
-                listing_str = str(item.get("listingDate") or "").strip()
-                if not listing_str or listing_str in {"-", "NA", "N/A", "None"}:
-                    continue
-
-                parsed_date = None
-                for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
-                    try:
-                        parsed_date = datetime.strptime(listing_str, fmt).date()
-                        break
-                    except ValueError:
-                        continue
-
-                if symbol and parsed_date and cutoff <= parsed_date <= today:
+                listing_date = parse_nse_date(item.get("listingDate"))
+                if symbol and listing_date and cutoff <= listing_date <= today:
                     records.append({
                         "Symbol": symbol,
                         "Company": company,
-                        "Listing_Date": parsed_date,
+                        "Listing_Date": listing_date,
                     })
-        except Exception as exc:
-            print(f"Error fetching {url}: {exc}")
+    except Exception as exc:
+        print(f"Error fetching {url}: {exc}")
 
     deduped = {}
     for rec in records:
