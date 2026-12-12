@@ -1,0 +1,28 @@
+name: NSE Mainboard IPO Tracker
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 4 * * 1-5"   # ~10:00 AM IST (04:30 UTC), Mon-Fri
+    - cron: "30 8 * * 1-5"   # ~2:00 PM IST (08:30 UTC), Mon-Fri
+    - cron: "30 11 * * 1-5"  # ~5:00 PM IST (11:30 UTC), Mon-Fri
+
+jobs:
+  update-ipo-sheet:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run IPO Tracker Agent
+        env:
+          GDRIVE_OAUTH_TOKEN_JSON: ${{ secrets.GDRIVE_OAUTH_TOKEN_JSON }}
+        run: python ipo_agent.py
