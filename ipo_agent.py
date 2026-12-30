@@ -1,24 +1,20 @@
 import io
-import json
 import math
-import os
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import openpyxl
 from openpyxl.styles import Font, PatternFill
 import pandas as pd
 import requests
 import yfinance as yf
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 IST = timezone(timedelta(hours=5, minutes=30))
-DRIVE_FOLDER_PATH = ["AI", "AI_Agents", "IPO_2"]
-EXCEL_FILENAME = "IPO 2.0.xlsx"
+DATA_DIR = Path(__file__).resolve().parent / "data"
+EXCEL_PATH = DATA_DIR / "ipo_tracker.xlsx"
+CSV_PATH = DATA_DIR / "ipo_tracker.csv"
 SHEET_NAME = "IPO_Tracker"
 ROLLING_DAYS = 90
 VALID_SERIES = {"EQ", "BE"}
@@ -43,83 +39,11 @@ def clean_num(val):
         return None
 
 
-def get_drive_service():
-    raw_token = os.environ.get("GDRIVE_OAUTH_TOKEN_JSON", "").strip()
-    if not raw_token:
-        raise RuntimeError("Missing GDRIVE_OAUTH_TOKEN_JSON environment variable.")
-
-    token_info = json.loads(raw_token)
-    creds = Credentials.from_authorized_user_info(
-        token_info, scopes=["https://www.googleapis.com/auth/drive"]
-    )
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-
-    return build("drive", "v3", credentials=creds, cache_discovery=False)
-
-
-def get_or_create_folder_path(service, path_parts):
-    parent_id = "root"
-    for folder_name in path_parts:
-        safe_name = folder_name.replace("'", "\\'")
-        query = (
-            f"name = '{safe_name}' and "
-            f"mimeType = 'application/vnd.google-apps.folder' and "
-            f"'{parent_id}' in parents and trashed = false"
-        )
-        res = service.files().list(q=query, spaces="drive", fields="files(id, name)").execute()
-        files = res.get("files", [])
-        if files:
-            parent_id = files[0]["id"]
-        else:
-            meta = {
-                "name": folder_name,
-                "mimeType": "application/vnd.google-apps.folder",
-                "parents": [parent_id],
-            }
-            created = service.files().create(body=meta, fields="id").execute()
-            parent_id = created["id"]
-    return parent_id
-
-
-def find_file_in_folder(service, folder_id, filename):
-    safe_name = filename.replace("'", "\\'")
-    query = (
-        f"name = '{safe_name}' and "
-        f"'{folder_id}' in parents and trashed = false"
-    )
-    res = service.files().list(q=query, spaces="drive", fields="files(id, name)").execute()
-    files = res.get("files", [])
-    return files[0]["id"] if files else None
-
-
-def download_excel_bytes(service, file_id):
-    request = service.files().get_media(fileId=file_id)
-    buf = io.BytesIO()
-    downloader = MediaIoBaseDownload(buf, request)
-    done = False
-    while not done:
-        _, done = downloader.next_chunk()
-    buf.seek(0)
-    return buf.read()
-
-
-def upload_excel_bytes(service, folder_id, filename, file_id, content_bytes):
-    media = MediaIoBaseUpload(
-        io.BytesIO(content_bytes),
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        resumable=True,
-    )
-    if file_id:
-        service.files().update(fileId=file_id, media_body=media).execute()
-        return file_id
-    meta = {
-        "name": filename,
-        "parents": [folder_id],
-        "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    }
-    created = service.files().create(body=meta, media_body=media, fields="id").execute()
-    return created["id"]
+def write_csv(excel_bytes):
+    """Plain-text copy of the sheet, read by the job that fills the Google Sheet."""
+    df = pd.read_excel(io.BytesIO(excel_bytes), sheet_name=SHEET_NAME)
+    df.to_csv(CSV_PATH, index=False)
+    return len(df)
 
 
 def create_nse_session():
@@ -508,23 +432,19 @@ def build_workbook(existing_bytes, ipo_rows, session, bhav_map):
 
 
 def main():
-    drive_service = get_drive_service()
-    target_folder_id = get_or_create_folder_path(drive_service, DRIVE_FOLDER_PATH)
-    existing_file_id = find_file_in_folder(drive_service, target_folder_id, EXCEL_FILENAME)
-    existing_bytes = (
-        download_excel_bytes(drive_service, existing_file_id) if existing_file_id else None
-    )
+    existing_bytes = EXCEL_PATH.read_bytes() if EXCEL_PATH.exists() else None
 
     session = create_nse_session()
     bhav_map = fetch_latest_bhavcopy_map(session)
     ipo_rows = fetch_recent_mainboard_ipos(session)
     print(f"Found {len(ipo_rows)} NSE Mainboard IPOs in rolling {ROLLING_DAYS}-day window.")
+    if not ipo_rows:
+        raise RuntimeError("NSE returned no IPOs; keeping the previous data.")
 
     excel_bytes = build_workbook(existing_bytes, ipo_rows, session, bhav_map)
-    file_id = upload_excel_bytes(
-        drive_service, target_folder_id, EXCEL_FILENAME, existing_file_id, excel_bytes
-    )
-    print(f"Updated '{EXCEL_FILENAME}' (ID: {file_id}) in {' > '.join(DRIVE_FOLDER_PATH)}.")
+    DATA_DIR.mkdir(exist_ok=True)
+    EXCEL_PATH.write_bytes(excel_bytes)
+    print(f"Saved {write_csv(excel_bytes)} rows to {EXCEL_PATH.name} and {CSV_PATH.name}.")
 
 
 if __name__ == "__main__":
