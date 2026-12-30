@@ -106,7 +106,8 @@ def fetch_latest_bhavcopy_map(session):
                                     "high": clean_num(r.get(high_col)),
                                     "low": clean_num(r.get(low_col)),
                                 }
-                print(f"Loaded {len(bhav_map)} EQ/BE prices from Bhavcopy ({ymd}).")
+                bhav_map["_date"] = dt
+                print(f"Loaded {len(bhav_map) - 1} EQ/BE prices from Bhavcopy ({ymd}).")
                 break
         except Exception as exc:
             print(f"Bhavcopy check {ymd} skipped: {exc}")
@@ -397,7 +398,14 @@ def build_workbook(existing_bytes, ipo_rows, session, bhav_map):
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     today = datetime.now(IST).date()
-    live_map = fetch_live_price_map([item["Symbol"] for item in ipo_rows])
+    symbols = [item["Symbol"] for item in ipo_rows]
+    official_today = bhav_map.get("_date") == today
+    # Once today's official file is out, its close is better than the last trade.
+    live_map = {} if official_today else fetch_live_price_map(symbols)
+    if official_today:
+        fresh = {s for s in symbols if s in bhav_map or SYMBOL_ALIASES.get(s) in bhav_map}
+    else:
+        fresh = set(live_map)
     output_rows = []
 
     for item in ipo_rows:
@@ -445,14 +453,14 @@ def build_workbook(existing_bytes, ipo_rows, session, bhav_map):
             "Last_Updated": now_str,
         })
 
-    symbols = [row["Symbol"] for row in output_rows]
     STATUS_PATH.parent.mkdir(exist_ok=True)
     STATUS_PATH.write_text(json.dumps({
         "last_updated": now_str,
         "total": len(symbols),
-        "price_from_today": len([s for s in symbols if s in live_map]),
+        "price_from_today": len(fresh),
+        "price_source": "NSE closing file" if official_today else "Yahoo, during the day",
         "latest_price_time": max((v["time"] for v in live_map.values()), default=None),
-        "price_from_last_close": [s for s in symbols if s not in live_map],
+        "price_from_last_close": [s for s in symbols if s not in fresh],
     }, indent=2) + "\n")
 
     wb = openpyxl.Workbook()
