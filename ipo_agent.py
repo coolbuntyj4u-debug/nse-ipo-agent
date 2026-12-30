@@ -1,4 +1,5 @@
 import io
+import json
 import math
 import time
 import zipfile
@@ -15,6 +16,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 DATA_DIR = Path(__file__).resolve().parent / "data"
 EXCEL_PATH = DATA_DIR / "ipo_tracker.xlsx"
 CSV_PATH = DATA_DIR / "ipo_tracker.csv"
+STATUS_PATH = DATA_DIR / "last_run.json"
 SHEET_NAME = "IPO_Tracker"
 ROLLING_DAYS = 90
 VALID_SERIES = {"EQ", "BE"}
@@ -192,6 +194,45 @@ def fetch_recent_mainboard_ipos(session):
     return list(deduped.values())
 
 
+def fetch_live_price_map(symbols):
+    """Today's latest prices from Yahoo. The Bhavcopy only has them after the close."""
+    today = datetime.now(IST).date()
+    tickers = {f"{SYMBOL_ALIASES.get(s, s)}.NS": s for s in symbols}
+    live = {}
+    try:
+        df = yf.download(
+            list(tickers), period="1d", interval="1m", group_by="ticker",
+            progress=False, threads=4, timeout=20,
+        )
+    except Exception as exc:
+        print(f"Live price download failed: {exc}")
+        return live
+    for ticker, symbol in tickers.items():
+        try:
+            bars = df[ticker].dropna(subset=["Close"])
+        except KeyError:
+            continue
+        if bars.empty or bars.index[-1].tz_convert(IST).date() != today:
+            continue
+        live[symbol] = {
+            "ltp": clean_num(bars["Close"].iloc[-1]),
+            "high": clean_num(bars["High"].max()),
+            "low": clean_num(bars["Low"].min()),
+            "time": bars.index[-1].tz_convert(IST).strftime("%H:%M"),
+        }
+    print(f"Live prices for {len(live)} of {len(tickers)} symbols.")
+    return live
+
+
+def first_day_high_is_final(listing_date, last_updated):
+    """A high read while the listing day was still trading can still go up."""
+    try:
+        seen = datetime.strptime(str(last_updated), "%Y-%m-%d %H:%M IST")
+    except ValueError:
+        return True
+    return seen >= datetime.combine(listing_date, datetime.min.time()) + timedelta(hours=16)
+
+
 def fetch_yfinance_fallback(symbol):
     yf_sym = SYMBOL_ALIASES.get(symbol, symbol)
     ltp = None
@@ -231,7 +272,8 @@ def fetch_yfinance_fallback(symbol):
 
 
 def fetch_symbol_metrics(
-    session, symbol, bhav_map, existing_first_day_high=None, existing_support=None
+    session, symbol, bhav_map, existing_first_day_high=None, existing_support=None,
+    live_entry=None, listed_today=False,
 ):
     ltp = None
     first_day_high = clean_num(existing_first_day_high)
@@ -262,12 +304,20 @@ def fetch_symbol_metrics(
                 ltp = raw_ltp
             intra_high = clean_num((price_info.get("intraDayHighLow") or {}).get("max"))
             intra_low = clean_num((price_info.get("intraDayHighLow") or {}).get("min"))
-            if first_day_high is None and intra_high is not None:
+            if listed_today and first_day_high is None and intra_high is not None:
                 first_day_high = intra_high
             if support is None and intra_low is not None:
                 support = intra_low
     except Exception as exc:
         print(f"Quote error for {symbol}: {exc}")
+
+    # Today's own trades beat the last published close
+    if live_entry and live_entry["ltp"] is not None:
+        ltp = live_entry["ltp"]
+        if live_entry["low"] is not None:
+            support = min(support, live_entry["low"]) if support is not None else live_entry["low"]
+        if listed_today and live_entry["high"] is not None:
+            first_day_high = max(first_day_high or 0, live_entry["high"])
 
     # 3. Try NSE historical endpoint if Day-1 High or Support is missing
     if first_day_high is None or support is None:
@@ -339,12 +389,15 @@ def build_workbook(existing_bytes, ipo_rows, session, bhav_map):
                         "First_Day_High": clean_num(r.get("First_Day_High")),
                         "Support": clean_num(r.get("Support")),
                         "Breakout_Date": r.get("Breakout_Date"),
+                        "Last_Updated": r.get("Last_Updated"),
                     }
         except Exception as exc:
             print(f"Note reading existing sheet: {exc}")
 
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    today = datetime.now(IST).date()
+    live_map = fetch_live_price_map([item["Symbol"] for item in ipo_rows])
     output_rows = []
 
     for item in ipo_rows:
@@ -354,9 +407,16 @@ def build_workbook(existing_bytes, ipo_rows, session, bhav_map):
         prev_supp = prev.get("Support")
         prev_bdate = prev.get("Breakout_Date") if pd.notna(prev.get("Breakout_Date")) else ""
 
+        listing_date = item["Listing_Date"]
+        listed_today = listing_date == today
+        high_final = first_day_high_is_final(listing_date, prev.get("Last_Updated"))
+
         ltp, high_1d, support = fetch_symbol_metrics(
-            session, sym, bhav_map, prev_high, prev_supp
+            session, sym, bhav_map, prev_high if high_final else None, prev_supp,
+            live_map.get(sym), listed_today,
         )
+        if high_1d is None:
+            high_1d = prev_high
         time.sleep(0.3)
 
         pct_vs_high = None
@@ -365,7 +425,7 @@ def build_workbook(existing_bytes, ipo_rows, session, bhav_map):
 
         if ltp is not None and high_1d and high_1d > 0:
             pct_vs_high = round(((ltp - high_1d) / high_1d) * 100.0, 2)
-            if ltp >= high_1d:
+            if ltp >= high_1d and not (listed_today and datetime.now(IST).hour < 16):
                 signal = "Crossed High"
                 if not breakout_date:
                     breakout_date = today_str
@@ -384,6 +444,16 @@ def build_workbook(existing_bytes, ipo_rows, session, bhav_map):
             "Signal": signal,
             "Last_Updated": now_str,
         })
+
+    symbols = [row["Symbol"] for row in output_rows]
+    STATUS_PATH.parent.mkdir(exist_ok=True)
+    STATUS_PATH.write_text(json.dumps({
+        "last_updated": now_str,
+        "total": len(symbols),
+        "price_from_today": len([s for s in symbols if s in live_map]),
+        "latest_price_time": max((v["time"] for v in live_map.values()), default=None),
+        "price_from_last_close": [s for s in symbols if s not in live_map],
+    }, indent=2) + "\n")
 
     wb = openpyxl.Workbook()
     ws = wb.active
