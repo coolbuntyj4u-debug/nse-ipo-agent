@@ -1,8 +1,8 @@
 {
-  "last_updated": "2027-01-01 14:08 IST",
+  "last_updated": "2027-01-01 18:33 IST",
   "total": 51,
   "price_from_today": 51,
-  "price_source": "Yahoo, during the day",
-  "latest_price_time": "14:08",
+  "price_source": "NSE closing file",
+  "latest_price_time": null,
   "price_from_last_close": []
 }
